@@ -1,0 +1,179 @@
+name: Install issue-to-PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: Target name or owner/name (example stemina)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    if: >-
+      github.event.repository.private &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.ref_name == github.event.repository.default_branch &&
+      github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: issue-to-pr-installer
+      cancel-in-progress: false
+    env:
+      HUB_TOKEN: ${{ github.token }}
+      INSTALLER_TOKEN: ${{ secrets.INSTALLER_TOKEN }}
+      TARGET_INPUT: ${{ inputs.repository }}
+    steps:
+      - name: Open an install PR and ensure the apply-patch label exists
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          from urllib.error import HTTPError
+          from urllib.parse import quote, urlencode
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          API = "https://api.github.com"
+          TARGET_FILE = ".github/workflows/apply-patch.yml"
+          HUB_FILE = "target-workflow.yml"
+          LABEL = "apply-patch"
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          class ApiError(Exception):
+              def __init__(self, status, method, path):
+                  super().__init__(f"GitHub returned HTTP {status} for {method} {path.split('?')[0]}.")
+                  self.status = status
+
+          def request(token, method, path, body=None, missing=False):
+              req = Request(API + path, method=method,
+                            data=None if body is None else json.dumps(body).encode(),
+                            headers={"Authorization": f"Bearer {token}",
+                                     "Accept": "application/vnd.github+json",
+                                     "Content-Type": "application/json",
+                                     "X-GitHub-Api-Version": "2026-03-10"})
+              try:
+                  with build_opener(NoRedirect()).open(req, timeout=20) as res:
+                      data = res.read()
+                      return json.loads(data) if data else None
+              except HTTPError as exc:
+                  if missing and exc.code == 404:
+                      return None
+                  raise ApiError(exc.code, method, path) from None
+
+          def file_bytes(doc):
+              if not isinstance(doc, dict) or doc.get("type") != "file" or doc.get("encoding") != "base64":
+                  raise SystemExit("Expected a small regular file from the Contents API.")
+              return base64.b64decode(doc["content"])
+
+          def summary(text):
+              print(text)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                  f.write(text + "\n")
+
+          def main():
+              hub = os.environ["GITHUB_REPOSITORY"]
+              owner = hub.split("/", 1)[0]
+              target = os.environ["TARGET_INPUT"].strip()
+              name = r"[A-Za-z0-9_.-]{1,100}"
+              if not re.fullmatch(rf"(?:[A-Za-z0-9-]+/)?{name}", target):
+                  raise SystemExit("Enter a repository name or owner/name, not a URL.")
+              given_owner, _, repo_name = target.rpartition("/")
+              if (given_owner and given_owner.casefold() != owner.casefold()) or repo_name in {".", ".."}:
+                  raise SystemExit("Use a repository owned by the same personal account as the hub.")
+              target = f"{owner}/{repo_name}"
+              if target.casefold() == hub.casefold():
+                  raise SystemExit("The hub cannot install into itself.")
+              pat = os.environ.get("INSTALLER_TOKEN")
+              if not pat:
+                  raise SystemExit("Set the INSTALLER_TOKEN Actions secret in the private hub first.")
+
+              def get(path, **kw):
+                  return request(pat, "GET", path, **kw)
+
+              def post(path, payload):
+                  return request(pat, "POST", path, payload)
+
+              src = request(os.environ["HUB_TOKEN"], "GET",
+                            f"/repos/{hub}/contents/{HUB_FILE}?" + urlencode({"ref": os.environ["GITHUB_SHA"]}))
+              raw = file_bytes(src)
+              endpoint = f"/repos/{target}"
+              metadata = get(endpoint)
+              if metadata["owner"]["type"] != "User" or metadata["full_name"].casefold() != target.casefold():
+                  raise SystemExit("Expected a repo owned by the same personal account as the hub.")
+              if metadata.get("archived") or metadata.get("disabled") or not metadata.get("has_issues"):
+                  raise SystemExit("The target must be active, unarchived and have Issues enabled.")
+              base = metadata["default_branch"]
+              base_sha = get(f"{endpoint}/git/ref/heads/{quote(base, safe='/')}")["object"]["sha"]
+              file_path = f"{endpoint}/contents/{TARGET_FILE}"
+
+              def read_file(ref):
+                  return get(file_path + "?" + urlencode({"ref": ref}), missing=True)
+
+              existing = read_file(base_sha)
+              if existing is not None and file_bytes(existing) != raw:
+                  raise SystemExit(f"{TARGET_FILE} already exists with different contents. Keep the existing workflow; no changes made.")
+
+              def ensure_label():
+                  path = f"{endpoint}/labels"
+                  if get(f"{path}/{LABEL}", missing=True) is None:
+                      try:
+                          post(path, {"name": LABEL, "color": "1d76db", "description": "Turn the issue patch into a PR"})
+                      except ApiError as exc:
+                          if exc.status != 422 or get(f"{path}/{LABEL}", missing=True) is None:
+                              raise
+
+              if existing is not None:
+                  ensure_label()
+                  summary("Already installed on the default branch. The apply-patch label is present.")
+                  return
+
+              digest = hashlib.sha256(raw).hexdigest()[:12]
+              branch = f"configure/issue-to-pr-{digest}"
+              ref = f"refs/heads/{branch}"
+              branch_path = f"{endpoint}/git/ref/heads/{branch}"
+              branch_info = get(branch_path, missing=True)
+              if branch_info is None:
+                  post(f"{endpoint}/git/refs", {"ref": ref, "sha": base_sha})
+                  try:
+                      request(pat, "PUT", file_path,
+                              {"message": "Install issue-to-PR workflow", "branch": branch,
+                               "content": base64.b64encode(raw).decode("ascii")})
+                  except ApiError as exc:
+                      raise SystemExit(f"{exc} Setup branch {branch} may be empty. If it is empty, delete it on GitHub before retrying.") from None
+
+              head = get(branch_path)["object"]["sha"]
+              compare = get(f"{endpoint}/compare/{base_sha}...{head}")
+              changes = compare.get("files", [])
+              doc = read_file(head)
+              if (len(changes) != 1 or changes[0]["filename"] != TARGET_FILE or changes[0]["status"] != "added"
+                      or doc is None or file_bytes(doc) != raw):
+                  raise SystemExit(f"Setup branch {branch} does not contain exactly the expected file. Inspect it on GitHub; nothing was overwritten.")
+              head_query = urlencode({"state": "open", "head": f"{owner}:{branch}", "base": base})
+              prs = get(f"{endpoint}/pulls?{head_query}")
+              if prs:
+                  pr = prs[0]
+              else:
+                  pr = post(f"{endpoint}/pulls", {"title": "Install issue-to-PR workflow", "head": branch, "base": base,
+                                                    "body": "Installs the owner-only apply-patch issue workflow. Review before merging. Enable the target's Actions permission to create PRs if it is off."})
+              summary(f"Review and merge the [installation PR]({pr['html_url']}).")
+              ensure_label()
+              summary("The apply-patch label is present. Check the target's Actions setting before using it.")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except ApiError as exc:
+                  raise SystemExit(f"{exc} Check token expiry, selected repositories, token permissions and repository rules.") from None
+          PY
